@@ -19,6 +19,8 @@
   const KIT = ['Router', 'ONU', 'Set-top box', 'Adapter', 'Other'];
   const ROLE = { Executive: 'Executive (field)', Office: 'Office (central renewal team)', Manager: 'Manager' };
   const MAX_PHOTOS = 4;
+  const MAX_WAIT = 15; // days a follow-up may be put off; the backend checks the same limit
+  const REVISIT = ['promise', 'door_locked', 'not_available']; // results that need a next date
 
   const ICON = {
     rupee: 'M7 4h10M7 9h10M7 4c8 0 8 9 0 9l8 7', clock: 'M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18', lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
@@ -28,6 +30,7 @@
     box: 'M3 12h18v7H3zM7 15.5h.01M11 15.5h.01M7 12V5M17 12V5', user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 21c0-4 4-6 8-6s8 2 8 6', camera: 'M4 8h4l2-3h4l2 3h4v11H4zM12 16a3 3 0 1 0 0-6 3 3 0 0 0 0 6',
     x: 'M6 6l12 12M18 6L6 18', refresh: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4',
   };
+  ICON.calendar = 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4';
   const icon = (n) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
 
   /* --------------------------------------------------------------- format */
@@ -129,7 +132,7 @@
   /* ---------------------------------------------------------------- views */
   const tabs = () => {
     const r = S.data.me.role;
-    if (r === 'Executive') return [['visit', 'To visit', 'door'], ['mine', 'My visits', 'list']];
+    if (r === 'Executive') return [['visit', 'To visit', 'door'], ['follow', 'Follow-up', 'calendar'], ['mine', 'My visits', 'list']];
     const t = [['verify', 'To check', 'check'], ['visits', 'Visits', 'list'], ['customers', 'Customers', 'people'], ['devices', 'Devices', 'box']];
     return r === 'Manager' ? [...t, ['team', 'Team', 'user']] : t;
   };
@@ -172,24 +175,38 @@
   const queued = (l) => S.queue.some((v) => v.payload.leadId === l.id);
   const dueDate = (l) => (l.last && l.last.next) || l.followUp;
   const isDue = (l) => !!dueDate(l) && dueDate(l) <= today();
+  /** The date the last visit set, unless the office sent that visit back. */
+  const nextVisit = (l) => (l.last && l.last.review !== 'returned' && l.last.next) || '';
+  /** Waits in Follow-up until its date, then comes back to To visit. */
+  const parked = (l) => nextVisit(l) > today();
+  const callBack = (l) => !!nextVisit(l) && !parked(l);
   const queueToCheck = () => (isExec() ? [] : S.data.visits.filter((v) => v.review === 'pending').reverse());
   /** A sent-back visit needs action until a newer visit is recorded for the same lead. */
   const sentBack = () => (isExec() ? S.data.visits.filter((v, i, a) => v.review === 'returned' && !a.slice(0, i).some((x) => x.leadId === v.leadId) && !S.queue.some((q) => q.payload.leadId === v.leadId)) : []);
 
   const VIEW = {
     visit() {
-      const all = S.data.leads.filter((l) => !queued(l) && (l.devicePending || !waiting(l)));
+      const all = S.data.leads.filter((l) => !queued(l) && !parked(l) && (l.devicePending || !waiting(l)));
       const sets = {
-        '': all, due: all.filter((l) => isDue(l) && !l.devicePending), fresh: all.filter((l) => !l.visits),
+        '': all, due: all.filter((l) => callBack(l) || (isDue(l) && !l.devicePending)), fresh: all.filter((l) => !l.visits),
         again: all.filter((l) => l.visits && !l.devicePending), device: all.filter((l) => l.devicePending),
       };
       if (!sets[S.chip]) S.chip = '';
       const back = (l) => l.last && l.last.review === 'returned';
-      const rank = (l) => (back(l) ? 0 : isDue(l) && l.last ? 1 : 2);
-      const rows = sets[S.chip].filter((l) => hit(l) && (!S.area || area(l) === S.area)).sort((a, b) => !!b.assigned - !!a.assigned || rank(a) - rank(b) || (a.expiry < b.expiry ? 1 : -1));
+      const rank = (l) => (back(l) ? 0 : callBack(l) ? 1 : l.assigned ? 2 : isDue(l) && l.last ? 3 : 4);
+      const rows = sets[S.chip].filter((l) => hit(l) && (!S.area || area(l) === S.area)).sort((a, b) => rank(a) - rank(b) || (rank(a) === 1 ? nextVisit(a).localeCompare(nextVisit(b)) : 0) || (a.expiry < b.expiry ? 1 : -1));
       return `<div class="tools">${search('Search User ID, phone or address')}
         ${chips([['', 'All', all.length], ['due', 'Due today', sets.due.length], ['fresh', 'Not visited', sets.fresh.length], ['again', 'Visit again', sets.again.length], ['device', 'Device pickup', sets.device.length]])}${areaPick(all)}</div>
         ${paged(rows, leadRow, S.q ? empty('No match in your list', 'Only expired customers in your areas are listed. Check the spelling, or ask the office.') : empty('Nothing to visit here', 'Customers in your areas appear here the day after they expire.'))}`;
+    },
+    follow() {
+      const all = S.data.leads.filter((l) => parked(l) && !queued(l)), soon = (n) => all.filter((l) => gap(nextVisit(l)) <= n);
+      const sets = { '': all, tomorrow: soon(1), week: soon(7) };
+      if (!sets[S.chip]) S.chip = '';
+      const rows = sets[S.chip].filter((l) => hit(l) && (!S.area || area(l) === S.area)).sort((a, b) => nextVisit(a).localeCompare(nextVisit(b)) || (a.expiry < b.expiry ? 1 : -1));
+      return `<div class="tools">${search('Search User ID, phone or address')}
+        ${chips([['', 'All', all.length], ['tomorrow', 'Tomorrow', sets.tomorrow.length], ['week', 'Next 7 days', sets.week.length]])}${areaPick(all)}</div>
+        ${paged(rows, leadRow, S.q ? empty('No match in Follow-up', 'Look in To visit, or check the spelling.') : empty('No follow-ups waiting', 'After a visit, customers with a later date wait here. On that date they move back to To visit.'))}`;
     },
     mine() {
       const v = S.data.visits, t = v.filter((x) => x.at.slice(0, 10) === today());
@@ -236,7 +253,8 @@
     if (!l.last) return '';
     const v = l.last;
     if (v.review === 'returned') return `<p class="note bad">Office sent this back: ${esc(v.note)}</p>`;
-    return `<p class="soft">${v.outcome === 'promise' ? `<span class="tag wait">Will pay ${esc(day(v.next))}</span>` : `<span class="tag">${OUT[v.outcome]?.[0] || ''}</span>`} ${esc(v.by)}, ${esc(when(v.at))}${v.remark ? `<br>${esc(v.remark)}` : ''}</p>`;
+    const late = callBack(l) ? -gap(v.next) : -1, due = late > 0 ? `<span class="tag bad">Follow-up ${days(late)} late</span> ` : late === 0 ? '<span class="tag bad">Follow-up today</span> ' : '';
+    return `<p class="soft">${due}${v.outcome === 'promise' ? `<span class="tag wait">Will pay ${esc(day(v.next))}</span>` : `<span class="tag">${OUT[v.outcome]?.[0] || ''}</span>${v.next ? ` <span class="tag wait">Visit again ${esc(day(v.next))}</span>` : ''}`} ${esc(v.by)}, ${esc(when(v.at))}${v.remark ? `<br>${esc(v.remark)}` : ''}</p>`;
   };
   const leadTop = (l) => `<div class="row between"><div class="grow"><p class="who">${esc(l.name || l.userId)}</p>${l.name ? `<p class="soft">${esc(l.userId)}</p>` : ''}</div><div class="num who">${l.amount ? rs(l.amount) : ''}</div></div>
     <p>${l.address ? esc(l.address) + '<br>' : ''}<span class="soft">${esc(area(l))}${l.address ? '' : ', no address yet'}</span></p>
@@ -294,15 +312,18 @@
       <label class="btn file">${icon('camera')}Take photo<input type="file" accept="image/*" capture="environment" data-photo></label>
       ${gallery ? `<label class="btn file">${icon('image')}From gallery<input type="file" accept="image/*" multiple data-photo></label>` : ''}</div><small id="photo-help"></small></fieldset>`;
   }
+  /** First and last date allowed. A customer may pay later today, but a second visit is tomorrow at the earliest. */
+  function nextRange(o) { const at = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return ymd(d); }; return [at(o === 'promise' ? 0 : 1), at(MAX_WAIT)]; }
   function drawFields() {
-    const f = $('[data-form=visit]'), o = f.outcome.value, l = form.lead, tomorrow = ymd(new Date(Date.now() + 864e5));
+    const f = $('[data-form=visit]'), o = f.outcome.value, l = form.lead;
+    const dateField = (t) => `<label class="field"><span>${t}</span><input name="next" type="date" min="${nextRange(o)[0]}" max="${nextRange(o)[1]}"><small>Up to ${MAX_WAIT} days from today. The customer waits in Follow-up until then.</small></label>`;
     $('#more').innerHTML = {
       paid: () => `<label class="field"><span>Amount collected (₹)</span><input name="amount" inputmode="decimal" autocomplete="off" value="${l.amount || ''}"></label>
         <fieldset class="field"><legend>Paid by</legend>${radios('mode', MODES.map((m) => [m, m]))}</fieldset>
         <label class="field"><span>Payment reference (optional)</span><input name="ref" autocomplete="off" maxlength="60"><small>UPI or cheque number</small></label>${photoField(o)}${noteField('Note (optional)')}`,
-      promise: () => `<label class="field"><span>When will they pay?</span><input name="next" type="date" min="${ymd(new Date())}"></label>${noteField('What did the customer say? (optional)')}${photoField(o)}`,
-      door_locked: () => `${photoField(o)}<label class="field"><span>Visit again on (optional)</span><input name="next" type="date" min="${tomorrow}"></label>${noteField('Note (optional)')}`,
-      not_available: () => `${photoField(o)}<label class="field"><span>Visit again on (optional)</span><input name="next" type="date" min="${tomorrow}"></label>${noteField('Who did you speak to? (optional)')}`,
+      promise: () => `${dateField('When will they pay?')}${noteField('What did the customer say? (optional)')}${photoField(o)}`,
+      door_locked: () => `${photoField(o)}${dateField('Visit again on')}${noteField('Note (optional)')}`,
+      not_available: () => `${photoField(o)}${dateField('Visit again on')}${noteField('Who did you speak to? (optional)')}`,
       not_renewing: () => `<label class="field"><span>Reason</span><select name="reason"><option value="">Choose a reason</option>${REASONS.map((r) => `<option>${esc(r)}</option>`).join('')}</select></label>
         <fieldset class="field"><legend>Our router or device</legend>${radios('device', Object.entries(DEVICE))}</fieldset><div class="stack" id="device"></div>${noteField('Note', 'Needed if the device was not collected or the reason is Other')}`,
     }[o]();
@@ -346,7 +367,12 @@
       if (!(p.amount > 0)) return bad('Enter the amount collected.');
       if (!p.mode) return bad('Choose how the customer paid.');
     }
-    if (o === 'promise' && !p.next) return bad('Choose the date the customer will pay.');
+    if (REVISIT.includes(o)) {
+      const [from, to] = nextRange(o); p.dateRule = MAX_WAIT;
+      if (!p.next) return bad(o === 'promise' ? 'Choose the date the customer will pay.' : 'Choose the date to visit again.');
+      if (p.next < from) return bad(o === 'promise' ? 'That date has passed. Choose today or later.' : 'Choose tomorrow or a later date.');
+      if (p.next > to) return bad(`Choose a date up to ${day(to)}. Follow-ups can wait ${MAX_WAIT} days at most.`);
+    }
     if (o === 'not_renewing') {
       p.reason = val('reason'); p.device = val('device'); p.serial = val('serial'); p.deviceType = [...f.querySelectorAll('[name=kit]:checked')].map((k) => k.value).join(', ');
       if (!p.reason) return bad('Choose the reason.');
